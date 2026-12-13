@@ -61,6 +61,7 @@ function dlog() {
 }
 
 function __init_messages__() {
+	: "${verbosity:=2}"
 	exec {__STOUTFD__}>&1
 	exec {__STERRFD__}>&2
 	extract_verbosity "$@"
@@ -179,6 +180,8 @@ function __end_messages__() {
 	unset __LOG_OPEN__	__STOUTFD__ __STERRFD__ __LOG__ __LOGPATH__ __LOGFD__ __SED_SO_PID__ __SO_PIPE_PATH__ __SE_PIPE_PATH__ __SED_SE_PID__
 	trap - EXIT
 }
+
+__init_messages__ "$@"
 
 # relevant information... i think?
 

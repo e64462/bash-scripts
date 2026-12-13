@@ -1,8 +1,5 @@
 #!/usr/bin/bash
 
-source /usr/local/lib/backUP/logging
-source /usr/local/lib/backUP/args2array
-
 shopt -s extglob
 
 CONFIGURATION_DIR='/usr/local/etc/backUP'
@@ -19,6 +16,8 @@ REPO_STR='This is a Borg Backup repository.'
 SMOL_OPTS='a:e:r:hblLcs!u!v!'
 LONG_OPTS='dest!,pass,verb!'
 declare -a dupe_paths
+
+source /usr/local/lib/backUP/args2array
 
 usage(){
 cat << EOF
@@ -655,8 +654,6 @@ find_configuration_file() {
 	return 0
 }
 
-__init_messages__ "$@"
-
 if [[ ${__LOGS_LOADED__} -ne 1 ]]; then
 	ecrit "$FILENAME depends on logging."
 	exit 1
@@ -681,9 +678,9 @@ if [[ $borg_install_check -ne 0 || $borg_version_check -ne 0 ]]; then
 	exit 1
 fi
 
-if [[ $# -eq 0 ]]; then
-	usage
-	exit 1
+if (( ${#ARGS[@]} == 0 )); then
+    usage
+    exit 1
 fi
 
 if [[ $EUID -ne 0 ]]; then
@@ -691,7 +688,6 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 
-__parse_args__ || exit $?
 for arg in "${!ARGS[@]}"; do
 	case "$arg" in
 		a ) unpack_args ADD_ARGS "${ARGS[a]}"

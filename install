@@ -59,7 +59,6 @@ echo "Installing backUP and support files..."
 declare -A FILES=(
 	[backUP]="/usr/local/bin/backUP"
 	[args2array]="/usr/local/lib/backUP/args2array"
-    [parse_args]="/usr/local/lib/backUP/parse_args"
 	[logging]="/usr/local/lib/backUP/logging"
 	[redact]="/usr/local/bin/redact"
 )
