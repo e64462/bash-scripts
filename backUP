@@ -1,7 +1,6 @@
 #!/usr/bin/bash
 
-source /usr/local/lib/backUP/logging
-source /usr/local/lib/backUP/args2array
+source /usr/local/lib/backUP/logging || exit $?
 
 shopt -s extglob
 
@@ -563,10 +562,25 @@ prepare_mount_path() {
 		fi
 	else
 		edebug "Kernel shows that '$path' is already mounted. Waiting up to ${timer}m for remote host."
-		if ! timeout "${timer}m" stat "$path" &> /dev/null; then
-			ewarn "Timeout waiting for '$path' to become available."
-			return 1
-		fi
+		local deadline=$((SECONDS + timer * 60))
+		local remaining attempt
+
+		while (( SECONDS < deadline )); do
+			remaining=$((deadline - SECONDS))
+			(( remaining > 0 )) || break
+			attempt=$((remaining < 10 ? remaining : 10))
+
+			if timeout --kill-after=1s "${attempt}s" stat -- "$path" &> /dev/null; then
+				return 0
+			fi
+
+			if (( SECONDS < deadline )); then
+				sleep 1
+			fi
+		done
+		
+		ewarn "Timeout (${timer}m) waiting for '$path' to become available."
+		return 1
 	fi
 }
 
@@ -642,11 +656,6 @@ find_configuration_file() {
 
 __init_messages__ "$@"
 
-if [[ ${__ARGS_LOADED__} -ne 1 ]]; then
-	ecrit "$FILENAME depends on args2array."
-	exit 1
-fi
-
 if [[ ${__LOGS_LOADED__} -ne 1 ]]; then
 	ecrit "$FILENAME depends on logging."
 	exit 1
@@ -682,7 +691,7 @@ if [[ $EUID -ne 0 ]]; then
 fi
 
 declare -A ARGS
-args2array ARGS "$@"
+source /usr/local/lib/backUP/parse_args || exit $?
 
 for arg in "${!ARGS[@]}"; do
 	case "$arg" in
