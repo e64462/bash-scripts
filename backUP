@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 
-source /usr/local/lib/backUP/logging || exit $?
+source /usr/local/lib/backUP/logging
+source /usr/local/lib/backUP/args2array
 
 shopt -s extglob
 
@@ -690,9 +691,7 @@ if [[ $EUID -ne 0 ]]; then
 	exit 1
 fi
 
-declare -A ARGS
-source /usr/local/lib/backUP/parse_args || exit $?
-
+__parse_args__ || exit $?
 for arg in "${!ARGS[@]}"; do
 	case "$arg" in
 		a ) unpack_args ADD_ARGS "${ARGS[a]}"

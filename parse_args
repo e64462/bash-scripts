@@ -5,6 +5,8 @@
 # as an associative array, with SMOL_OPTS and/or LONG_OPTS configured.
 source "$(dirname -- "${BASH_SOURCE[0]}")/args2array" || return $?
 
+declare -A ARGS=()
+
 args2array --positionals __args2array_positionals ARGS "$@" || return $?
 set -- "${__args2array_positionals[@]}"
 unset __args2array_positionals

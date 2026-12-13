@@ -7,6 +7,10 @@ fi
 source /usr/local/lib/backUP/logging || return $?
 export __ARGS_LOADED__=1
 
+shopt -s expand_aliases
+
+alias __parse_args__='source /usr/local/lib/backUP/parse_args'
+
 validate_option() {
 	# return 0: one or more arguments
 	# return 1: exactly one argument
