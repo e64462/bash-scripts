@@ -1,0 +1,364 @@
+#!/usr/bin/bash
+# SPDX-License-Identifier: GPL-3.0-or-later
+# redact -- sanitize local diagnostic text, without logging sensitive values.
+set +x
+set -o pipefail
+export LC_ALL=C
+umask 077
+
+CONFIG_DIR=/usr/local/etc/redact
+LIB_DIR=/usr/local/lib/backUP
+
+# The shared libraries export their load guards. Reset them for this process.
+unset __LOGS_LOADED__ __ARGS_LOADED__ __LOG_OPEN__ __LOG_STOUT__ __LOG_STERR__ __LOGFD__
+verbosity=2
+if [[ ! -r $LIB_DIR/logging ||
+      ! -r $LIB_DIR/args2array ||
+      ! -r $LIB_DIR/parse_args ]]; then
+    printf 'redact: required bash-scripts libraries are missing.\n' >&2
+    exit 1
+fi
+source "$LIB_DIR/logging" || exit 1
+__init_messages__
+
+output_tmp=
+cleanup() {
+    local status=$?
+    trap - EXIT
+    if [[ -n $output_tmp ]]; then rm -f -- "$output_tmp" 2>/dev/null; fi
+    __end_messages__ || :
+    exit "$status"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
+
+die() { ecrit "$*"; exit 1; }
+usage() {
+    cat <<'USAGE'
+Usage: redact [-o OUTPUT] [INPUT]
+       command | redact [-o OUTPUT]
+
+  -o, --output FILE  Write sanitized text to FILE instead of stdout.
+  -h, --help         Show this help.
+  --                 End options (for input names beginning with a dash).
+  INPUT or -         Read INPUT, or stdin when omitted or '-'.
+
+Configuration: /usr/local/etc/redact/{strings,filters}.txt
+Text only. Review the sanitized output before sharing it.
+USAGE
+}
+
+SMOL_OPTS='ho!'
+LONG_OPTS='help,output!'
+
+declare -A ARGS=()
+
+source "$LIB_DIR/parse_args" || die 'Argument parsing failed.'
+
+if (( $# > 1 )); then
+    die 'Only one input file may be specified.'
+fi
+
+if [[ -v ARGS[o] && -v ARGS[output] ]]; then
+    die 'Output may only be specified once.'
+fi
+
+input=${1--}
+output=${ARGS[o]-${ARGS[output]-}}
+
+if [[ -v ARGS[o] || -v ARGS[output] ]]; then
+    [[ -n $output && $output != -* ]] ||
+        die 'Specify an output filename; use ./ for a name beginning with a dash.'
+fi
+
+if [[ -v ARGS[h] || -v ARGS[help] ]]; then
+    usage
+    exit 0
+fi
+
+for utility in ip getent awk sed stat timeout mktemp mv dirname sort cut; do
+    command -v "$utility" >/dev/null || die "Missing required utility: $utility."
+done
+
+# Do not execute shell commands from configurations editable by other users.
+check_config() {
+    local path=$1 kind=$2 owner mode metadata
+    [[ ! -L $path ]] || die 'A configuration path must not be a symbolic link.'
+    if [[ $kind == dir ]]; then
+        [[ -d $path && -r $path && -x $path ]] || die 'Configuration directory is missing or inaccessible.'
+    else
+        [[ -f $path && -r $path ]] || die 'A configuration file is missing or unreadable.'
+    fi
+    metadata=$(stat -c '%u %a' -- "$path" 2>/dev/null) || die 'Cannot inspect configuration permissions.'
+    read -r owner mode <<< "$metadata"
+    [[ $owner == 0 && $mode =~ ^[0-7]{3,4}$ ]] || die 'Configuration must be owned by root.'
+    (( (8#$mode & 0022) == 0 )) || die 'Configuration must not be group- or world-writable.'
+}
+check_config "$CONFIG_DIR" dir
+check_config "$CONFIG_DIR/strings.txt" file
+check_config "$CONFIG_DIR/filters.txt" file
+
+if [[ $input == - ]]; then
+    [[ ! -t 0 ]] || die 'No input supplied. Pipe a command or specify a file.'
+else
+    [[ -f $input && -r $input ]] || die 'Input must be a readable regular file.'
+fi
+if [[ -n $output ]]; then
+    [[ ! -L $output ]] || die 'Output must not be a symbolic link.'
+    [[ ! -e $output || -f $output ]] || die 'Output must be a regular file.'
+    if [[ $input != - && -e $output && $input -ef $output ]]; then
+        die 'Input and output must be different files.'
+    fi
+fi
+
+# Keep the sed program in memory, never in process arguments or a rule file.
+# Only sanitized content is written to disk, and only when -o is requested.
+declare -a rules=()
+# Escape a literal for GNU sed ERE, including our substitution delimiter (~).
+escape_ere() {
+    local text=$1 char i
+    escaped=
+    for (( i=0; i<${#text}; i++ )); do
+        char=${text:i:1}
+        case $char in
+            '\'|'.'|'^'|'$'|'*'|'+'|'?'|'('|')'|'{'|'}'|'['|']'|'|'|'~') escaped+="\\$char" ;;
+            *) escaped+=$char ;;
+        esac
+    done
+}
+add_literal() {
+    [[ -n $1 ]] || return 0
+    escape_ere "$1"
+    rules+=("s~$escaped~[REDACTED]~g")
+}
+# Repeat boundary substitutions twice: two adjacent matches can share a
+# separator, which a single global sed substitution would consume only once.
+add_bounded() {
+    local left=$1 pattern=$2 right=$3 marker=$4 flags=${5:-g} rule
+    rule="s~$left($pattern)$right~\\1$marker\\3~$flags"
+    rules+=("$rule" "$rule")
+}
+
+add_credentials() {
+    local prefix suffix category key label mode strong explicit
+    # Whitespace-only assignments are ambiguous. Require a recognized field
+    # name, and never match arbitrary suffixes after a credential name (e.g.
+    # ssl_password_file, proxy_cookie_path, token_endpoint). Generic _pass
+    # and camelCase suffixes require an explicit assignment separator.
+    prefix='(^|[^[:alnum:]_.-])'
+    for category in PASSWORD API_KEY TOKEN; do
+        case $category in
+            PASSWORD)
+                strong='([[:alnum:]_.-]*[_.-])?(password|passwd|passphrase|pwd)|(--)?pass|((db|mysql|postgres|smtp|ldap|redis|auth|admin|user|ftp|imap|pop3|mail)[_.-])pass'
+                explicit='[[:alnum:]_.-]*(password|passwd|passphrase|pwd)|([[:alnum:]_.-]*[_.-])?pass|[[:alnum:]_.-]*mysql_pwd' ;;
+            API_KEY)
+                strong='([[:alnum:]_.-]*[_.-])?(api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key|preshared[_-]?key|secret[_-]?key|client[_-]?secret|secret)|api[[:blank:]]+key|client[[:blank:]]+secret'
+                explicit='[[:alnum:]_.-]*(api[_-]?key|access[_-]?key|auth[_-]?key|private[_-]?key|preshared[_-]?key|secret[_-]?key|client[_-]?secret|secret)' ;;
+            TOKEN)
+                strong='([[:alnum:]_.-]*[_.-])?(token|authorization)|access[[:blank:]]+token|refresh[[:blank:]]+token'
+                explicit='[[:alnum:]_.-]*(token|authorization)|([[:alnum:]_.-]*[_.-])?cookie' ;;
+        esac
+        for mode in strong explicit; do
+            if [[ $mode == strong ]]; then
+                key=$strong
+                suffix='["\x27]?[[:blank:]=:>,;|]+'
+            else
+                key=$explicit
+                suffix='["\x27]?[[:blank:]]*[=:>,;|][[:blank:]=:>,;|]*'
+            fi
+            label="($key)"
+            # Group 1 = left delimiter; group 2 = label and separators.
+            rules+=(
+                "s~$prefix($label\\\\[\"\\x27][[:blank:]=:>,;|]+).*~\\1\\2[$category]~gI"
+                "s~$prefix($label$suffix)\"(\\\\.|[^\"\\\\])*(\"|\\\\?$)~\\1\\2\"[$category]\"~gI"
+                "s~$prefix($label$suffix)\\x27(\\\\.|[^\\x27\\\\])*(\\x27|\\\\?$)~\\1\\2'[$category]'~gI"
+                "s~$prefix($label$suffix)[^\"\\x27[:blank:]=:>,;|].*~\\1\\2[$category]~gI"
+            )
+        done
+    done
+    # Credentials recognizable without a label. These are deliberately not
+    # exhaustive; arbitrary opaque values need strings.txt or filters.txt.
+    rules+=(
+        's~(Bearer|Basic)[[:blank:]]+[A-Za-z0-9._\~+/-]+=*~\1 [TOKEN]~gI'
+        's~(gh[pousr]_[A-Za-z0-9_]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9_-]{16,}|sk_(live|test)_[A-Za-z0-9]{12,}|xox[baprs]-[A-Za-z0-9-]{10,}|(AKIA|ASIA)[A-Z0-9]{16})~[API_KEY]~g'
+        's~eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+~[TOKEN]~g'
+        's~([[:alpha:]][[:alnum:]+.-]*://)[^/@[:blank:]]+:[^/@[:blank:]]+@~\1[USER]:[PASSWORD]@~g'
+        # PEM private-key blocks: suppress the body through the END marker.
+        # If no END appears, suppress the rest of the input rather than leak.
+        '/-----BEGIN [^-]*PRIVATE KEY-----/,/-----END [^-]*PRIVATE KEY-----/c\[PRIVATE_KEY]'
+    )
+
+}
+
+# IPv6: expand an assigned address into eight numeric hextets, then construct
+# an ERE matching every legal zero-padding/compression of that same address.
+# The optional mixed dotted-decimal form is covered as well.
+declare -a hex_groups=()
+expand_ipv6() {
+    local addr=${1,,} left right tail oct1 oct2 oct3 oct4 h1 h2 x missing
+    local -a a=() b=() all=()
+    addr=${addr%%%*}
+    if [[ $addr == *.* ]]; then
+        tail=${addr##*:}
+        [[ $tail =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+        oct1=${BASH_REMATCH[1]}; oct2=${BASH_REMATCH[2]}; oct3=${BASH_REMATCH[3]}; oct4=${BASH_REMATCH[4]}
+        for x in "$oct1" "$oct2" "$oct3" "$oct4"; do (( 10#$x <= 255 )) || return 1; done
+        printf -v h1 '%x' "$((10#$oct1*256+10#$oct2))"
+        printf -v h2 '%x' "$((10#$oct3*256+10#$oct4))"
+        addr=${addr%:*}:$h1:$h2
+    fi
+    if [[ $addr == *::* ]]; then
+        left=${addr%%::*}; right=${addr#*::}
+        [[ $right != *::* ]] || return 1
+        [[ -z $left ]] || IFS=: read -r -a a <<< "$left"
+        [[ -z $right ]] || IFS=: read -r -a b <<< "$right"
+        missing=$((8-${#a[@]}-${#b[@]}))
+        (( missing >= 1 )) || return 1
+        all=("${a[@]}")
+        while (( missing-- > 0 )); do all+=(0); done
+        all+=("${b[@]}")
+    else
+        IFS=: read -r -a all <<< "$addr"
+    fi
+    (( ${#all[@]} == 8 )) || return 1
+    hex_groups=()
+    for x in "${all[@]}"; do
+        [[ $x =~ ^[0-9a-f]{1,4}$ ]] || return 1
+        hex_groups+=("$((16#$x))")
+    done
+}
+join_colon() { local IFS=:; joined="$*"; }
+# Append all compression alternatives for a vector of ERE hextets; for mixed
+# notation, the last element is an IPv4 expression and is never compressed.
+compression_alternatives() {
+    local zero_count=$1 i j left right
+    shift
+    local -a parts=("$@")
+    join_colon "${parts[@]}"; alternatives+=("$joined")
+    for ((i=0; i<zero_count; i++)); do
+        [[ ${hex_groups[i]} == 0 ]] || continue
+        for ((j=i; j<zero_count; j++)); do
+            [[ ${hex_groups[j]} == 0 ]] || break
+            join_colon "${parts[@]:0:i}"; left=$joined
+            join_colon "${parts[@]:j+1}"; right=$joined
+            alternatives+=("$left::$right")
+        done
+    done
+}
+add_ipv6() {
+    local addr=$1 n h joined dotted pattern
+    local -a parts=() alternatives=()
+    expand_ipv6 "$addr" || die 'Could not interpret a local IPv6 address.'
+    # Loopback and wildcard addresses carry no host-specific information.
+    if [[ ${hex_groups[*]} == '0 0 0 0 0 0 0 1' ||
+          ${hex_groups[*]} == '0 0 0 0 0 0 0 0' ]]; then return 0; fi
+    if [[ ${hex_groups[*]:0:6} == '0 0 0 0 0 65535' ]] &&
+        (( (hex_groups[6] >> 8) == 127 )); then return 0; fi
+    for n in "${hex_groups[@]}"; do
+        if (( n == 0 )); then
+            parts+=('0{1,4}')
+        else
+            printf -v h '%x' "$n"
+            parts+=("0{0,$((4-${#h}))}$h")
+        fi
+    done
+    compression_alternatives 8 "${parts[@]}"
+    printf -v dotted '%d\\.%d\\.%d\\.%d' "$((hex_groups[6] >> 8))" "$((hex_groups[6] & 255))" "$((hex_groups[7] >> 8))" "$((hex_groups[7] & 255))"
+    compression_alternatives 6 "${parts[@]:0:6}" "$dotted"
+    local IFS='|'; pattern="${alternatives[*]}"
+    # Permit labels such as ip:2001:db8::1, but not a preceding hex hextet.
+    add_bounded '(^|[^[:alnum:]_:]|[[:alnum:]_.-]*[g-zG-Z_][[:alnum:]_.-]*:)' "$pattern" '($|[^[:alnum:]_:.]|\.$|\.[^0-9])' '[IPv6]' gI
+}
+add_ipv4() {
+    escape_ere "$1"
+    add_bounded '(^|[^[:alnum:]_.])' "$escaped" '($|[^[:alnum:]_.]|\.$|\.[^0-9])' '[IPv4]'
+}
+collect_addresses() {
+    local entries family address unused
+    local -A seen=()
+    local -a ipv4=()
+    # Only the Internet-facing interface is sensitive by default. A
+    # present interface with no addresses (e.g. IPv6 disabled) is valid.
+    entries=$(ip -o address show dev wan0 2>/dev/null) || die 'Could not enumerate wan0 addresses.'
+    while read -r unused unused family address unused; do
+        address=${address%%/*}
+        [[ -n $address ]] || continue
+        [[ ! -v seen[$address] ]] || continue
+        seen[$address]=1
+        case $family in
+            inet)
+                case $address in 127.*|0.0.0.0) continue ;; esac
+                add_ipv6 "::ffff:$address"; ipv4+=("$address") ;;
+            inet6) add_ipv6 "$address" ;;
+        esac
+    done <<< "$entries"
+    for address in "${ipv4[@]}"; do add_ipv4 "$address"; done
+    rules+=('s~\[\[IPv6\]\]~[IPv6]~g')
+}
+collect_users() {
+    local min users name
+    min=$(awk '$1=="UID_MIN" && $2~/^[0-9]+$/ {min=$2} END {print (min==""?1000:min)}' /etc/login.defs 2>/dev/null) || die 'Could not determine the normal-user UID threshold.'
+    [[ $min =~ ^[0-9]+$ ]] || die 'Invalid normal-user UID threshold.'
+    users=$(getent passwd 2>/dev/null) || die 'Could not enumerate user accounts.'
+    # Include NSS users at or above the configured regular UID threshold. Longest first
+    # avoids masking one account name inside a longer one before its own rule.
+    users=$(printf '%s\n' "$users" | awk -F: -v lo="$min" '$3~/^[0-9]+$/ && $3>=lo && $3!=0 && $3!=65534 && $3!=4294967294 && $1!="nobody" {print length($1),$1}' | sort -rn | cut -d' ' -f2-) || die 'Could not identify normal users.'
+    while IFS= read -r name; do
+        [[ -n $name ]] || continue
+        escape_ere "$name"
+        add_bounded '(^|[^[:alnum:]_])' "$escaped" '($|[^[:alnum:]_])' '[USER]'
+    done <<< "$users"
+}
+collect_strings() {
+    local line
+    while IFS= read -r line || [[ -n $line ]]; do
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:blank:]]*(#|$) ]] && continue
+        add_literal "$line"
+    done < "$CONFIG_DIR/strings.txt" || die 'Could not read strings.txt.'
+}
+collect_filters() {
+    local line result value number=0
+    while IFS= read -r line || [[ -n $line ]]; do
+        ((number++))
+        line=${line%$'\r'}
+        [[ $line =~ ^[[:blank:]]*(#|$) ]] && continue
+        # The command never sees the input stream; stdout alone supplies rules.
+        # Suppress stderr because it could itself contain unredacted secrets.
+        if ! result=$(timeout --kill-after=2s 30s bash -o pipefail -c "$line" </dev/null 2>/dev/null); then
+            die "filters.txt line $number failed or timed out; no output was emitted."
+        fi
+        while IFS= read -r value; do
+            value=${value%$'\r'}
+            [[ -n $value ]] || continue
+            add_literal "$value"
+        done <<< "$result"
+    done < "$CONFIG_DIR/filters.txt" || die 'Could not read filters.txt.'
+}
+
+add_credentials
+# Explicit literals run before automatic account/address rules; this prevents
+# a username inside a configured secret from obscuring the complete match.
+collect_strings
+collect_filters
+collect_addresses
+collect_users
+
+sanitize() {
+    if [[ $input == - ]]; then
+        sed -E -f <(printf '%s\n' "${rules[@]}")
+    else
+        sed -E -f <(printf '%s\n' "${rules[@]}") -- "$input"
+    fi
+}
+if [[ -n $output ]]; then
+    output_tmp=$(mktemp -- "$(dirname -- "$output")/.redact.XXXXXXXX" 2>/dev/null) || die 'Could not create a private output file.'
+    sanitize > "$output_tmp" 2>/dev/null || die 'Redaction failed; output was not replaced.'
+    mv -fT -- "$output_tmp" "$output" 2>/dev/null || die 'Could not publish the sanitized output file.'
+    output_tmp=
+else
+    sanitize 2>/dev/null || die 'Redaction failed.'
+fi
+exit 0
