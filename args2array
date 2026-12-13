@@ -5,7 +5,7 @@ if [[ ${__ARGS_LOADED__:-0} -eq 1 ]] && declare -F args2array >/dev/null; then
 	return 0
 fi
 source /usr/local/lib/backUP/logging || return $?
-export __ARGS_LOADED__=1
+__ARGS_LOADED__=1
 
 validate_option() {
 	# return 0: one or more arguments

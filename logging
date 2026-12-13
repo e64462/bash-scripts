@@ -1,7 +1,7 @@
 #!/bin/bash
 
 [[ ${__LOGS_LOADED__} -eq 1 ]] && return 0
-export __LOGS_LOADED__=1
+__LOGS_LOADED__=1
 
 shopt -s extglob # required to consistently extract the verbosity from positional parameters
 

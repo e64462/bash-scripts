@@ -9,17 +9,12 @@ umask 077
 CONFIG_DIR=/usr/local/etc/redact
 LIB_DIR=/usr/local/lib/backUP
 
-# The shared libraries export their load guards. Reset them for this process.
-unset __LOGS_LOADED__ __ARGS_LOADED__ __LOG_OPEN__ __LOG_STOUT__ __LOG_STERR__ __LOGFD__
-verbosity=2
-if [[ ! -r $LIB_DIR/logging ||
-      ! -r $LIB_DIR/args2array ||
-      ! -r $LIB_DIR/parse_args ]]; then
+if [[ ! -r $LIB_DIR/logging || ! -r $LIB_DIR/args2array ]]; then
     printf 'redact: required bash-scripts libraries are missing.\n' >&2
     exit 1
 fi
+
 source "$LIB_DIR/logging" || exit 1
-__init_messages__
 
 output_tmp=
 cleanup() {
@@ -53,9 +48,7 @@ USAGE
 SMOL_OPTS='ho!'
 LONG_OPTS='help,output!'
 
-declare -A ARGS=()
-
-source "$LIB_DIR/parse_args" || die 'Argument parsing failed.'
+source "$LIB_DIR/args2array" || exit $?
 
 if (( $# > 1 )); then
     die 'Only one input file may be specified.'
