@@ -1,0 +1,10 @@
+#!/bin/bash
+
+# Source without explicit arguments, in the script or function whose
+# positional parameters should be replaced. ARGS must already be declared
+# as an associative array, with SMOL_OPTS and/or LONG_OPTS configured.
+source "$(dirname -- "${BASH_SOURCE[0]}")/args2array" || return $?
+
+args2array --positionals __args2array_positionals ARGS "$@" || return $?
+set -- "${__args2array_positionals[@]}"
+unset __args2array_positionals

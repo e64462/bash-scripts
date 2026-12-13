@@ -1,247 +1,211 @@
 #!/bin/bash
 
-[[ ${__ARGS_LOADED__} -eq 1 ]] && return 0
+# Load definitions once per shell, not once per inherited environment.
+if [[ ${__ARGS_LOADED__:-0} -eq 1 ]] && declare -F args2array >/dev/null; then
+	return 0
+fi
+source /usr/local/lib/backUP/logging || return $?
 export __ARGS_LOADED__=1
 
-source /usr/local/lib/backUP/logging
-
 validate_option() {
-	# return 0 if option is valid and requires 1 or more arguments
-	# return 1 if option is valid and requires exactly 1 argument
-	# return 2 if option is valid and requires 0 arguments
-	# return 3 if option is invalid
-
-	local opt="$1"		# option to search for
-	local lgth=${#opt}
-
-	local goffset 
-	if [[ $lgth -eq 1 ]]; then
-		# opt is short
-		local optstr=$SMOL_OPTS
-		goffset=${optstr%%$opt*}
+	# return 0: one or more arguments
+	# return 1: exactly one argument
+	# return 2: zero arguments
+	# return 3: invalid option
+	local opt="$1" lgth=${#1} goffset optstr match
+	if [[ -z $opt || $opt == *[!a-zA-Z0-9_-]* ]]; then
+		return 3
+	fi
+	if [[ ${2-} == short || ( -z ${2-} && $lgth -eq 1 ) ]]; then
+		optstr=${SMOL_OPTS-}
+		goffset=${optstr%%"$opt"*}
 		goffset=${#goffset}
 		if [[ $goffset -lt ${#optstr} ]]; then
-			# a match was found
-			if [[ "${optstr:$(( goffset + lgth )):1}" == ":" ]]; then
-				# the option requires 1 or more arguments
-				return 0
-			elif [[ "${optstr:$(( goffset + lgth )):1}" == "!" ]]; then
-				# the option requires exactly 1 argument
-				return 1
-			else
-				return 2
-			fi
+			case "${optstr:$(( goffset + lgth )):1}" in
+				:) return 0 ;;
+				!) return 1 ;;
+				*) return 2 ;;
+			esac
 		fi
-	else # opt is long
-		local optstr="$LONG_OPTS"
-		local lastchar="${optstr: -1}"
-		local firstchar="${optstr:0:1}"
-	
-		[[ "$firstchar" != "," ]] && optstr=",$optstr"
-		[[ "$lastchar" != "," ]] && optstr="${optstr},"
-	
+	else
+		optstr=",${LONG_OPTS-},"
 		local -a fullstring_matches=(",${opt}," ",${opt}:," ",${opt}!,")
-		
-		local match
-		for match in "${fullstring_matches[@]}"	; do
-			goffset=${optstr%%$match*}
+		for match in "${fullstring_matches[@]}"; do
+			goffset=${optstr%%"$match"*}
 			goffset=${#goffset}
-	
 			if [[ $goffset -lt ${#optstr} ]]; then
-				# a match was found
-				if [[ "${match: -2:1}" == ":" ]]; then
-					# the option requires one or more arguments
-					return 0
-				elif [[ "${match: -2:1}" == "!" ]]; then
-					# the option requires exactly one argument
-					return 1
-				else
-					# the option does not require any arguments
-					return 2
-				fi
+				case "${match: -2:1}" in
+					:) return 0 ;;
+					!) return 1 ;;
+					*) return 2 ;;
+				esac
 			fi
 		done
 	fi
 	return 3
 }
 
+# Retained for callers of the original helper. The parser below handles
+# attached values directly, so that a literal leading hyphen is preserved.
 expand_options() {
 	declare -n _opts=$1
-	
-	local cmpd="$2"
-	cmpd="${cmpd//-/}"
+	local cmpd="${2#-}" i status
 	_opts=()
-	local i
-
 	for (( i = 0; i < ${#cmpd}; i++ )); do
-		validate_option "${cmpd:$i:1}"
-		case "$?" in
-			0 | 1 ) _opts+=("-${cmpd:i:1}" "${cmpd:i+1}")
-					return 0
-					;;
-			2 ) _opts=("-${cmpd:i:1}" "${_opts[@]}")
-				;;
-			3 ) ecrit "option '-${cmpd:i:1}' is invalid."
-				exit 3
-				;;
+		status=0
+		validate_option "${cmpd:i:1}" short || status=$?
+		case "$status" in
+			0 | 1)
+				_opts+=("-${cmpd:i:1}")
+				if [[ -n ${cmpd:i+1} ]]; then
+					_opts+=("${cmpd:i+1}")
+				fi
+				return 0 ;;
+			2) _opts+=("-${cmpd:i:1}") ;;
+			3) ecrit "option '-${cmpd:i:1}' is invalid."; exit 3 ;;
 		esac
 	done
+	return 0
 }
 
 args2array() {
-	declare -n __arr=$1 && shift
-	
-	local __exitcode __ctr=0 __i __exitcode __opt __temp
+	# Legacy: args2array ARGS "$@"
+	# Opt-in: args2array --positionals POSITIONALS ARGS "$@"
+	local __capture=0
+	if [[ ${1-} == --positionals ]]; then
+		if (( $# < 3 )); then
+			ecrit 'args2array requires two output arrays'
+			exit 5
+		fi
+		declare -n __pos="$2"
+		__pos=()
+		__capture=1
+		shift 2
+	fi
+	if (( $# == 0 )); then
+		ecrit 'args2array requires an associative output array'
+		exit 5
+	fi
+	declare -n __arr="$1"
+	shift
 
-	while (( $# > 0 )); do	
+	local __exitcode __ctr __i __opt __kind __tail __attached __value
+	while (( $# > 0 )); do
 		etrace "first positional is '$1'"
-		if [[ ${1:0:1} == "-" ]]; then
-			# we're working with an option
-			if [[ ! "${1:1:1}" == "-" && ${#1} > 2 ]]; then
-			# interpret parameter as concatenated
-				expand_options __temp "${1//-/}"
-				shift
-				set -- "${__temp[@]}" "$@"
-				continue
-			elif [[ "${1:0:2}" == "--" && -n "${1//[^=]/}" ]]; then
-				__temp="$1"
-				shift
-				set -- "${__temp%=*}" "${__temp#*=}" "$@"
+		if (( __capture )) && [[ $1 == -- ]]; then
+			shift
+			__pos+=("$@")
+			break
+		fi
+		if [[ $1 != -* || ( $__capture == 1 && $1 == - ) ]]; then
+			if (( __capture )); then
+				__pos+=("$1")
 			fi
-			__opt=${1//-/}
-			if [[ ${#__opt} -gt 1 ]]; then
-				__opt=${1#'--'}
-			else
-				__opt=${1#'-'}
-			fi
-			etrace "searching optstrings for '$__opt'"
-			validate_option "$__opt"
-			__exitcode=$?
-			if [[ $__exitcode -gt 2 ]]; then
-				ecrit "option '$1' is not a valid option"
-				exit $__exitcode
-			else
-				__ctr=0
-				edumpvar __opt __arr[$__opt]
-				if [[ $__exitcode -eq 0 ]]; then
-					# option requires one or more arguments
-					for __i in "${@:2}"; do
-						if [[ ${__i:0:1} == "-" ]]; then
-							break
-						else
-							if [[ ! ${__arr[$__opt]+isset} ]]; then
-								__arr[$__opt]="${__i}"
-							else
-								__arr[$__opt]="${__arr[$__opt]};${__i}"
-							fi
-							etrace "appending: '$__i' ' to __arr[$__opt] which is now '${__arr[$__opt]}'"
-							(( __ctr++ ))
-						fi
-					done
-					if [[ $__ctr -eq 0 ]]; then
-						ecrit "option '$1' requires an argument"
-						exit 1
-					fi
-				elif [[ $__exitcode -eq 1 ]]; then
-					# option requires exactly one argument
-					if [[ ! ${__arr[$__opt]+isset} && -n "$2" && ${2:0:1} != "-" ]]; then
-						# at least one parameter was passed
-						if	[[ -z "$3" || "${3:0:1}" == "-" ]]; then
-							# at most one parameter was passed
-							 __arr[$__opt]="$2"
-							__ctr=1
-						else
-							# too many arguments passed, no bueno
-							ecrit "option '$1' takes exactly one argument"
-							exit 5
-						fi
-					else
-						# not enough arguments passed, no bueno
-						ecrit "option '$1' takes exactly one argument"
-						exit 5
-					fi
-				else
-					# option does not accept any arguments
-					if [[ -n "$2" && ${2:0:1} != "-" ]]; then
-						# too many arguments passed to the option
-						ecrit "option '$1' does not take any argument"
-						exit 5
-					else
-						__arr[$__opt]=""
-					fi
-				fi
-				edumpvar __opt __arr[$__opt]
-				# all 3 blocks require a shift because each corresponds to a valid option which should be removed
-				shift $(( __ctr + 1 ))
+			shift
+			continue
+		fi
+
+		__attached=0
+		__value=''
+		__tail=''
+		if [[ $1 == --* ]]; then
+			__kind=long
+			__opt=${1#--}
+			if [[ $__opt == *=* ]]; then
+				__attached=1
+				__value=${__opt#*=}
+				__opt=${__opt%%=*}
 			fi
 		else
-			shift # ignore every option not starting with -
-				  # can maybe (but not likely) be changed in the future for some sort of positional arguments...
+			__kind=short
+			__opt=${1:1:1}
+			__tail=${1:2}
 		fi
+		etrace "searching optstrings for '$__opt'"
+		__exitcode=0
+		validate_option "$__opt" "$__kind" || __exitcode=$?
+		if [[ $__exitcode -gt 2 ]]; then
+			ecrit "option '$1' is not a valid option"
+			exit "$__exitcode"
+		fi
+
+		# A short flag in a compound token consumes one character only.
+		# For an option taking values, the suffix is its first value.
+		if [[ -n $__tail ]]; then
+			if [[ $__exitcode -eq 2 ]]; then
+				__arr[$__opt]=''
+				edumpvar __opt "__arr[$__opt]"
+				shift
+				set -- "-$__tail" "$@"
+				continue
+			fi
+			__attached=1
+			__value=$__tail
+		fi
+
+		__ctr=0
+		if [[ $__exitcode -eq 0 ]]; then
+			# Option requires one or more arguments.
+			if (( __attached )); then
+				if [[ ! ${__arr[$__opt]+isset} ]]; then
+					__arr[$__opt]=$__value
+				else
+					__arr[$__opt]+=";$__value"
+				fi
+			fi
+			for __i in "${@:2}"; do
+				if [[ $__i == -* && ! ( $__capture == 1 && $__i == - ) ]]; then
+					break
+				fi
+				if [[ ! ${__arr[$__opt]+isset} ]]; then
+					__arr[$__opt]=$__i
+				else
+					__arr[$__opt]+=";$__i"
+				fi
+				etrace "appending: '$__i' to __arr[$__opt]"
+				(( ++__ctr ))
+			done
+			if (( __ctr == 0 && ! __attached )); then
+				ecrit "option '$1' requires an argument"
+				exit 1
+			fi
+		elif [[ $__exitcode -eq 1 ]]; then
+			# Option requires exactly one argument; no lookahead in positional mode.
+			if [[ ${__arr[$__opt]+isset} ]]; then
+				ecrit "option '$1' takes exactly one argument and may only occur once"
+				exit 5
+			fi
+			if (( ! __attached )); then
+				if (( $# < 2 )) || [[ $2 == -* && ! ( $__capture == 1 && $2 == - ) ]]; then
+					ecrit "option '$1' takes exactly one argument"
+					exit 5
+				fi
+				__value=$2
+				__ctr=1
+			fi
+			# Preserve legacy rejection of empty or surplus option arguments.
+			if (( ! __capture )) && [[ -z $__value || ( -n ${@:__ctr+2:1} && ${@:__ctr+2:1} != -* ) ]]; then
+				ecrit "option '$1' takes exactly one argument"
+				exit 5
+			fi
+			__arr[$__opt]=$__value
+		else
+			# A zero-argument flag consumes no following positional parameters.
+			if (( __attached )) || { (( ! __capture )) && [[ -n ${2-} && $2 != -* ]]; }; then
+				ecrit "option '$1' does not take any argument"
+				exit 5
+			fi
+			__arr[$__opt]=''
+		fi
+		edumpvar __opt "__arr[$__opt]"
+		shift $(( __ctr + 1 ))
 	done
+	return 0
 }
 
 unpack_args() {
-	declare -n _a=$1	# xD
+	declare -n _a=$1
 	local _pld=$2
 	local IFS=';'
 	_a=($_pld)
 }
-
-# UNCOMMENT these lines and run the examples below for usage
-# OUTPUT, RETURN CODES, CORE FUNCTIONS HAVE ALL CHANGED SINCE
-# THESE EXAMPLES WERE COPIED, IT WILL PROBABLY CHANGE AGAIN...
-# ---------------------------------------------------------------------
-
-# SMOL_OPTS="a:b!c"    # NOT comma separated, : denotes mandatory argument
-# LONG_OPTS="alpha!,beta:,gamma" # comma separated, : denotes mandatory argument
-
-# declare -A associative_array # must be declared BEFORE function call
-
-# args2array associative_array "$@"
-
-# Print the key=value pairs
-# for key in "${!associative_array[@]}"; do
-#	printf "%s=%s\n" "$key" "'${associative_array[$key]% }'"
-# done
-
-# -----------------------------------------------------------------------
-# EXAMPLE-1 USAGE 
-
-# $ args2array -a arg-1 arg\ 2 "arg 3" --alpha --beta arg -a arg-4 -b
-# beta=''arg''
-# alpha=''
-# b=''
-# a=''arg-1' 'arg 2' 'arg 3' 'arg-4''
-
-# $ echo $?
-# 0
-
-# -----------------------------------------------------------------------
-# EXAMPLE-2 USAGE
-
-# $ args2array -a arg-1 -f
-# error: option '-f' is not a valid option
-
-# $ echo $?
-# 2
-
-# -----------------------------------------------------------------------
-# EXAMPLE-3 USAGE
-
-# $ args2array -a
-# error: option '-a' requires an argument
-
-# $ echo $?
-# 1
-
-# ------------------------------------------------------------------------
-# EXAMPLE-4 USAGE
-
-# $ args2array --beta
-# error: option '--beta' requires an argument
-
-# echo $?
-# 1
-
-# ------------------------------------------------------------------------
