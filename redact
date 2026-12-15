@@ -124,7 +124,7 @@ escape_ere() {
 add_literal() {
     [[ -n $1 ]] || return 0
     escape_ere "$1"
-    rules+=("s~$escaped~[REDACTED]~g")
+    rules+=("s~$escaped~[REDACTED]~gI")
 }
 # Repeat boundary substitutions twice: two adjacent matches can share a
 # separator, which a single global sed substitution would consume only once.
@@ -301,7 +301,7 @@ collect_users() {
     while IFS= read -r name; do
         [[ -n $name ]] || continue
         escape_ere "$name"
-        add_bounded '(^|[^[:alnum:]_])' "$escaped" '($|[^[:alnum:]_])' '[USER]'
+        add_bounded '(^|[^[:alnum:]_])' "$escaped" '($|[^[:alnum:]_])' '[USER]' 'gI'
     done <<< "$users"
 }
 collect_strings() {
